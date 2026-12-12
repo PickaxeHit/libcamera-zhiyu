@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * Hardware 3A (AEC/AWB) and IQ controller for SM8750 IFE980 FD pipeline.
+ * Hardware 3A (AEC/AWB/CDAF), IQ controller, and Adreno GPU TNR for SM8750 IFE980.
  */
 
 #include "ife980_isp.h"
@@ -9,14 +9,18 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <linux/videodev2.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/videodev2.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <libcamera/base/log.h>
 #include <libcamera/controls.h>
+#include <libcamera/framebuffer.h>
 
+#include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor.h"
 #include "libcamera/internal/v4l2_subdevice.h"
 
@@ -132,11 +136,6 @@ void Ife980Isp::programLsc502()
 
 void Ife980Isp::programCc131(double rGain, double bGain)
 {
-	/*
-	 * Mild natural CCM in [R, G, B] row order, multiplied by diag(rGain, 1, bGain),
-	 * then packed into IFE980 CC131 column-major [G_in, B_in, R_in] -> [G_out, B_out, R_out]
-	 * with Q8 (256 = 1.0x, q_factor = 1).
-	 */
 	constexpr double ccm[3][3] = {
 		{  1.12, -0.06, -0.06 },
 		{ -0.04,  1.10, -0.06 },
@@ -149,21 +148,20 @@ void Ife980Isp::programCc131(double rGain, double bGain)
 		for (int c = 0; c < 3; ++c)
 			m[r][c] = ccm[r][c] * wb[c] * 256.0;
 
-	/* Map [G=1, B=2, R=0] */
 	constexpr int order[3] = { 1, 2, 0 };
 	std::array<uint32_t, 10> words{};
 	for (int colIdx = 0; colIdx < 3; ++colIdx) {
 		int inCh = order[colIdx];
-		uint32_t cg = s12(m[1][inCh]); /* G_out */
-		uint32_t cb = s12(m[2][inCh]); /* B_out */
-		uint32_t cr = s12(m[0][inCh]); /* R_out */
+		uint32_t cg = s12(m[1][inCh]);
+		uint32_t cb = s12(m[2][inCh]);
+		uint32_t cr = s12(m[0][inCh]);
 		words[colIdx * 2 + 0] = cg | (cb << 16);
 		words[colIdx * 2 + 1] = cr;
 	}
-	words[6] = 0; /* offset G */
-	words[7] = 0; /* offset B */
-	words[8] = 0; /* offset R */
-	words[9] = 1; /* q_factor = 1 (Q8) */
+	words[6] = 0;
+	words[7] = 0;
+	words[8] = 0;
+	words[9] = 1;
 
 	setExtCtrlPtr(kCidCc131, words.data(), sizeof(words));
 }
@@ -175,6 +173,215 @@ void Ife980Isp::updateAbf(double gainX)
 	if (lastAbf_ < 0 || std::abs(strength - lastAbf_) >= 4) {
 		setExtCtrlInt(kCidAbf451Strength, strength);
 		lastAbf_ = strength;
+	}
+}
+
+void Ife980Isp::configure(const Size &size, uint32_t stride)
+{
+	width_ = size.width;
+	height_ = size.height;
+	stride_ = stride ? stride : size.width;
+	tnr_.configure(width_, height_, stride_);
+}
+
+void Ife980Isp::initAf()
+{
+	lens_ = sensor_ ? sensor_->focusLens() : nullptr;
+	afSamples_.clear();
+	afRetriggerCount_ = 0;
+	afBestFom_ = -1.0;
+
+	if (!lens_) {
+		afState_ = AfState::Disabled;
+		return;
+	}
+
+	const ControlInfoMap &lctrls = lens_->controls();
+	auto it = lctrls.find(V4L2_CID_FOCUS_ABSOLUTE);
+	if (it != lctrls.end()) {
+		focusMin_ = it->second.min().get<int32_t>();
+		focusMax_ = it->second.max().get<int32_t>();
+	} else {
+		focusMin_ = 0;
+		focusMax_ = 400;
+	}
+
+	int32_t span = std::max(1, focusMax_ - focusMin_);
+	afStep_ = std::max(8, span / 12);
+	afTargetPos_ = focusMin_ + std::min(16, span / 10);
+	afEndPos_ = focusMax_ - std::min(16, span / 10);
+	afBestPos_ = (focusMin_ + focusMax_) / 2;
+	curFocus_ = afTargetPos_;
+	lens_->setFocusPosition(curFocus_);
+	afWaitFrames_ = 3; /* initial settle after power-on */
+	afState_ = AfState::CoarseScan;
+
+	LOG(Ife980Isp, Info)
+		<< "Enabled VCM CDAF on " << lens_->model()
+		<< " range=[" << focusMin_ << ".." << focusMax_ << "]"
+		<< " coarseStep=" << afStep_;
+}
+
+bool Ife980Isp::measureContrast(FrameBuffer *buffer, double &fom, double &meanY)
+{
+	if (!buffer || buffer->planes().empty() || width_ < 64 || height_ < 64)
+		return false;
+
+	const int fd = buffer->planes()[0].fd.get();
+	const size_t yBytes = static_cast<size_t>(stride_) * height_;
+	if (fd < 0 || yBytes == 0)
+		return false;
+
+	struct dma_buf_sync syncStart{ DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+	::ioctl(fd, DMA_BUF_IOCTL_SYNC, &syncStart);
+
+	void *map = ::mmap(nullptr, yBytes, PROT_READ, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		struct dma_buf_sync syncEnd{ DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+		::ioctl(fd, DMA_BUF_IOCTL_SYNC, &syncEnd);
+		return false;
+	}
+
+	const uint8_t *yPtr = static_cast<const uint8_t *>(map);
+	const uint32_t x0 = std::max<uint32_t>(4, (width_ * 30) / 100);
+	const uint32_t x1 = std::min<uint32_t>(width_ - 4, (width_ * 70) / 100);
+	const uint32_t y0 = std::max<uint32_t>(4, (height_ * 30) / 100);
+	const uint32_t y1 = std::min<uint32_t>(height_ - 4, (height_ * 70) / 100);
+
+	uint64_t gradSum = 0;
+	uint64_t lumaSum = 0;
+	uint64_t count = 0;
+
+	for (uint32_t y = y0; y < y1; y += 4) {
+		const uint8_t *row = yPtr + static_cast<size_t>(y) * stride_;
+		const uint8_t *rowUp = yPtr + static_cast<size_t>(y - 2) * stride_;
+		const uint8_t *rowDn = yPtr + static_cast<size_t>(y + 2) * stride_;
+		for (uint32_t x = x0; x < x1; x += 4) {
+			int gx = static_cast<int>(row[x + 2]) - static_cast<int>(row[x - 2]);
+			int gy = static_cast<int>(rowDn[x]) - static_cast<int>(rowUp[x]);
+			gradSum += static_cast<uint64_t>(gx * gx + gy * gy);
+			lumaSum += row[x];
+			++count;
+		}
+	}
+
+	::munmap(map, yBytes);
+	struct dma_buf_sync syncEnd{ DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+	::ioctl(fd, DMA_BUF_IOCTL_SYNC, &syncEnd);
+
+	if (count == 0)
+		return false;
+
+	meanY = static_cast<double>(lumaSum) / static_cast<double>(count);
+	double meanGrad = static_cast<double>(gradSum) / static_cast<double>(count);
+	/* Exposure-invariant normalized gradient energy */
+	fom = (meanGrad / std::max(meanY * meanY, 100.0)) * 10000.0;
+	return true;
+}
+
+void Ife980Isp::stepAf(FrameBuffer *buffer)
+{
+	if (afState_ == AfState::Disabled || !lens_)
+		return;
+
+	if (afWaitFrames_ > 0) {
+		--afWaitFrames_;
+		return;
+	}
+
+	if (afState_ == AfState::Locked && (frameCount_ % 4) != 0)
+		return;
+
+	double fom = 0.0;
+	double meanY = 0.0;
+	if (!measureContrast(buffer, fom, meanY))
+		return;
+
+	if (afState_ == AfState::CoarseScan) {
+		if (fom > afBestFom_) {
+			afBestFom_ = fom;
+			afBestPos_ = curFocus_;
+		}
+		int32_t nextPos = curFocus_ + afStep_;
+		if (nextPos <= afEndPos_) {
+			curFocus_ = nextPos;
+			lens_->setFocusPosition(curFocus_);
+			afWaitFrames_ = 2;
+		} else {
+			/* Transition to FineScan around bestCoarsePos */
+			int32_t fineStep = std::max(4, afStep_ / 4);
+			afStep_ = fineStep;
+			afTargetPos_ = std::max(focusMin_, afBestPos_ - fineStep * 4);
+			afEndPos_ = std::min(focusMax_, afBestPos_ + fineStep * 4);
+			afSamples_.clear();
+			afBestFom_ = -1.0;
+			curFocus_ = afTargetPos_;
+			lens_->setFocusPosition(curFocus_);
+			afWaitFrames_ = 3;
+			afState_ = AfState::FineScan;
+		}
+	} else if (afState_ == AfState::FineScan) {
+		afSamples_.push_back({ curFocus_, fom });
+		if (fom > afBestFom_) {
+			afBestFom_ = fom;
+			afBestPos_ = curFocus_;
+		}
+		int32_t nextPos = curFocus_ + afStep_;
+		if (nextPos <= afEndPos_) {
+			curFocus_ = nextPos;
+			lens_->setFocusPosition(curFocus_);
+			afWaitFrames_ = 2;
+		} else {
+			/* Parabolic refinement around peak sample */
+			size_t bestIdx = 0;
+			for (size_t i = 1; i < afSamples_.size(); ++i) {
+				if (afSamples_[i].fom > afSamples_[bestIdx].fom)
+					bestIdx = i;
+			}
+			int32_t finalPos = afSamples_[bestIdx].pos;
+			if (bestIdx > 0 && bestIdx + 1 < afSamples_.size()) {
+				double y0 = afSamples_[bestIdx - 1].fom;
+				double y1 = afSamples_[bestIdx].fom;
+				double y2 = afSamples_[bestIdx + 1].fom;
+				double denom = (y0 - 2.0 * y1 + y2);
+				if (std::abs(denom) > 1e-6) {
+					double delta = 0.5 * (y0 - y2) / denom;
+					delta = std::clamp(delta, -0.5, 0.5);
+					finalPos = static_cast<int32_t>(std::lround(
+						afSamples_[bestIdx].pos + delta * afStep_));
+				}
+			}
+			finalPos = std::clamp(finalPos, focusMin_, focusMax_);
+			curFocus_ = finalPos;
+			lens_->setFocusPosition(curFocus_);
+			afLockedFom_ = afBestFom_;
+			afLockedY_ = meanY;
+			afRetriggerCount_ = 0;
+			afWaitFrames_ = 3;
+			afState_ = AfState::Locked;
+			tnr_.resetHistory();
+			LOG(Ife980Isp, Info)
+				<< "CDAF locked at focus_absolute=" << curFocus_
+				<< " fom=" << afLockedFom_
+				<< " frame=" << frameCount_;
+		}
+	} else if (afState_ == AfState::Locked) {
+		double fomRel = (afLockedFom_ > 1.0)
+					? std::abs(fom - afLockedFom_) / afLockedFom_
+					: 0.0;
+		double yRel = (afLockedY_ > 5.0)
+				      ? std::abs(meanY - afLockedY_) / afLockedY_
+				      : 0.0;
+		if (fomRel > 0.25 || yRel > 0.35) {
+			if (++afRetriggerCount_ >= 6) {
+				LOG(Ife980Isp, Debug)
+					<< "CDAF scene change detected (fom=" << fom
+					<< " vs " << afLockedFom_ << "), rescanning";
+				initAf();
+			}
+		} else {
+			afRetriggerCount_ = 0;
+		}
 	}
 }
 
@@ -225,7 +432,6 @@ void Ife980Isp::start(CameraSensor *sensor, V4L2Subdevice *vfePix)
 		swapRb_ = false;
 	}
 
-	/* Read current sensor exposure/gain as starting point. */
 	const std::array<uint32_t, 2> ctrlIds = { V4L2_CID_EXPOSURE, V4L2_CID_ANALOGUE_GAIN };
 	ControlList cur = sensor_->getControls(ctrlIds);
 	if (cur.contains(V4L2_CID_EXPOSURE))
@@ -238,18 +444,21 @@ void Ife980Isp::start(CameraSensor *sensor, V4L2Subdevice *vfePix)
 	else
 		curGain_ = std::clamp(static_cast<int32_t>(unityGain_ * 2.0), gainMin_, gainMax_);
 
-	/* Enable GLUT160, LSC502, initial CC131, and gain-linked ABF451. */
 	setExtCtrlInt(kCidGlut160Enable, 1);
 	programLsc502();
 	programCc131(curRGain_, curBGain_);
 	updateAbf(curGain_ / unityGain_);
+	initAf();
+	tnr_.resetHistory();
 
 	active_ = true;
 	LOG(Ife980Isp, Info)
 		<< "Started IFE980 hardware 3A for " << model
 		<< " exp=[" << expMin_ << ".." << expMax_ << "] cur=" << curExp_
 		<< " gain=[" << gainMin_ << ".." << gainMax_ << "] cur=" << curGain_
-		<< " unity=" << unityGain_;
+		<< " unity=" << unityGain_
+		<< " af=" << (lens_ ? "on" : "none")
+		<< " gpu_tnr=" << (tnr_.isEnabled() ? "on" : "off");
 }
 
 Ife980Isp::~Ife980Isp()
@@ -260,57 +469,70 @@ Ife980Isp::~Ife980Isp()
 void Ife980Isp::stop()
 {
 	active_ = false;
+	tnr_.stop();
 	if (fd_ >= 0) {
 		::close(fd_);
 		fd_ = -1;
 	}
 	sensor_ = nullptr;
+	lens_ = nullptr;
 	vfePix_ = nullptr;
 }
 
-void Ife980Isp::processFrame()
+void Ife980Isp::processFrame(FrameBuffer *buffer)
 {
-	if (!active_ || !sensor_ || !vfePix_)
+	if (!active_ || fd_ < 0 || !sensor_)
 		return;
 
 	++frameCount_;
 
+	/* 1. VCM CDAF runs on raw crisp NV12 Y plane before GPU TNR. */
+	stepAf(buffer);
+
+	/* 2. Zero-copy Adreno GPU temporal denoising (bypassed during active AF sweep). */
+	const double gainX = static_cast<double>(curGain_) / unityGain_;
+	if (afState_ == AfState::Disabled || afState_ == AfState::Locked)
+		tnr_.process(buffer, gainX);
+
+	/* 3. Read hardware AE_BG stats for AEC + AWB. */
 	std::array<uint32_t, kAeBgWords> stats{};
 	if (getExtCtrlPtr(kCidAeBgStats, stats.data(), sizeof(stats)) < 0)
 		return;
 
 	double wYSum = 0.0;
 	double wTotal = 0.0;
-	double rSum = 0.0, gSum = 0.0, bSum = 0.0;
-	double awbWeight = 0.0;
-	uint64_t totalPix = 0;
 	uint64_t satPix = 0;
+	uint64_t totalPix = 0;
 
-	for (uint32_t idx = 0; idx < kAeBgCells; ++idx) {
-		const uint32_t *c = &stats[idx * kAeBgCellWords];
-		uint32_t cntR = c[1] >> 16;
-		uint32_t cntGr = c[3] >> 16;
-		uint32_t cntGb = c[5] >> 16;
-		uint32_t cntB = c[7] >> 16;
-		uint32_t cntY = c[9] >> 16;
-		uint32_t satY = c[19] >> 16;
+	double rSum = 0.0;
+	double gSum = 0.0;
+	double bSum = 0.0;
+	double awbWeight = 0.0;
 
-		totalPix += cntY + satY;
-		satPix += satY;
+	for (uint32_t cell = 0; cell < kAeBgCells; ++cell) {
+		const uint32_t *c = &stats[cell * kAeBgCellWords];
+		uint32_t cntR = c[14];
+		uint32_t cntGr = c[15];
+		uint32_t cntGb = c[16];
+		uint32_t cntB = c[17];
+		uint32_t cntY = c[18];
+		uint32_t satY = c[19];
 
 		if (cntY == 0)
 			continue;
 
 		double yCell = static_cast<double>(c[8]) / static_cast<double>(cntY);
+		uint32_t gx = cell % 16;
+		uint32_t gy = cell / 16;
+		double dx = (static_cast<double>(gx) - 7.5) / 7.5;
+		double dy = (static_cast<double>(gy) - 7.5) / 7.5;
+		double weight = 1.0 + 1.5 * std::exp(-(dx * dx + dy * dy) * 2.0);
 
-		/* Center-weighted AE (2.0x in inner 8x8, 1.0x outer). */
-		uint32_t row = idx / 16;
-		uint32_t col = idx % 16;
-		double w = (row >= 4 && row < 12 && col >= 4 && col < 12) ? 2.0 : 1.0;
-		wYSum += yCell * w;
-		wTotal += w;
+		wYSum += yCell * weight;
+		wTotal += weight;
+		satPix += satY;
+		totalPix += cntY;
 
-		/* AWB from non-saturated, non-black cells. */
 		if (cntR > 0 && cntGr > 0 && cntGb > 0 && cntB > 0 &&
 		    yCell > 120.0 && yCell < 12000.0 && satY * 10 < cntY) {
 			double rCell = static_cast<double>(c[0]) / cntR;
@@ -329,7 +551,7 @@ void Ife980Isp::processFrame()
 	if (wTotal <= 0.0 || totalPix == 0)
 		return;
 
-	/* 1. AWB update (every frame, EMA smoothed). */
+	/* AWB update (every frame, EMA smoothed). */
 	if (awbWeight >= 4.0 && rSum > 1.0 && bSum > 1.0) {
 		double rTarget = std::clamp(gSum / rSum, 1.05, 2.80);
 		double bTarget = std::clamp(gSum / bSum, 1.05, 2.60);
@@ -339,14 +561,13 @@ void Ife980Isp::processFrame()
 		programCc131(curRGain_, curBGain_);
 	}
 
-	/* 2. AEC update (every 2 frames to respect 2-frame sensor latency). */
+	/* AEC update (every 2 frames to respect 2-frame sensor latency). */
 	if ((frameCount_ % 2) != 0)
 		return;
 
 	double yMean = std::max(1.0, wYSum / wTotal);
 	double satFrac = static_cast<double>(satPix) / static_cast<double>(totalPix);
 
-	/* Target ~2200 in 14-bit linear (~13.4% linear -> ~105/255 sRGB). */
 	double yTarget = 2200.0;
 	if (satFrac > 0.015) {
 		double backoff = std::max(0.45, 1.0 - (satFrac - 0.015) * 8.0);
@@ -361,7 +582,6 @@ void Ife980Isp::processFrame()
 	double curGainX = static_cast<double>(curGain_) / unityGain_;
 	double totalExp = static_cast<double>(curExp_) * curGainX * step;
 
-	/* Exposure-first, gain-second strategy to minimize sensor noise. */
 	int32_t newExp = std::clamp(static_cast<int32_t>(std::lround(totalExp)),
 				    expMin_, expMax_);
 	double minGainX = static_cast<double>(gainMin_) / unityGain_;
@@ -389,7 +609,9 @@ void Ife980Isp::processFrame()
 			<< " exp=" << curExp_
 			<< " gain=" << curGain_
 			<< " awb=(" << curRGain_ << "," << curBGain_ << ")"
-			<< " abf=" << lastAbf_;
+			<< " abf=" << lastAbf_
+			<< " focus=" << curFocus_
+			<< " tnr_ms=" << tnr_.lastGpuMs();
 	}
 }
 
