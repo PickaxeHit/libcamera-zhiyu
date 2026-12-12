@@ -973,12 +973,12 @@ size_t Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 
 	for (uint32_t cell = 0; cell < kAeBgCells; ++cell) {
 		const uint32_t *c = &stats[cell * kAeBgCellWords];
-		uint32_t cntR = c[14];
-		uint32_t cntGr = c[15];
-		uint32_t cntGb = c[16];
-		uint32_t cntB = c[17];
-		uint32_t cntY = c[18];
-		uint32_t satY = c[19];
+		uint32_t cntR = c[14] ? c[14] : (c[1] >> 16);
+		uint32_t cntGr = c[15] ? c[15] : (c[3] >> 16);
+		uint32_t cntGb = c[16] ? c[16] : (c[5] >> 16);
+		uint32_t cntB = c[17] ? c[17] : (c[7] >> 16);
+		uint32_t cntY = c[18] ? c[18] : (c[9] >> 16);
+		uint32_t satY = c[18] ? c[19] : (c[9] & 0xffffU);
 
 		if (cntY == 0)
 			continue;
@@ -997,7 +997,7 @@ size_t Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 		totalPix += cntY;
 
 		if (cntR > 0 && cntGr > 0 && cntGb > 0 && cntB > 0 &&
-		    yCell > 120.0 && yCell < 12000.0 && satY * 10 < cntY) {
+		    yCell > 40.0 && yCell < 12000.0 && satY * 10 < cntY) {
 			double rCell = static_cast<double>(c[0]) / cntR;
 			double gCell = 0.5 * (static_cast<double>(c[2]) / cntGr +
 					      static_cast<double>(c[4]) / cntGb);
