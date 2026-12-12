@@ -49,6 +49,8 @@
 #include "libcamera/internal/v4l2_subdevice.h"
 #include "libcamera/internal/v4l2_videodevice.h"
 
+#include <libcamera/formats.h>
+#include "libcamera/internal/framebuffer.h"
 #include "ife980_isp.h"
 
 namespace libcamera {
@@ -657,6 +659,8 @@ int SimpleCameraData::init()
 	 */
 	if (ife980PixEntity_) {
 		ife980_ = std::make_unique<Ife980Isp>();
+		controlInfo_ = ControlInfoMap(ife980_->controls(sensor_.get()),
+					      controls::controls);
 		LOG(SimplePipeline, Info)
 			<< "Using SM8750 IFE980 hardware ISP pipeline via "
 			<< ife980PixEntity_->name();
@@ -811,7 +815,7 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 				if (outSz.width + 4 <= size.width && outSz.height <= (size.height & ~7U)) {
 					Configuration c = config;
 					c.captureSize = outSz;
-					c.outputFormats = { pixelFormat };
+					c.outputFormats = { pixelFormat, formats::YUYV };
 					c.outputSizes = SizeRange(outSz);
 					configs_.push_back(c);
 				}
@@ -1023,6 +1027,25 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 			return;
 		}
 
+		if (ife980_) {
+			FrameBuffer *outBuf = conversionQueue_.front().outputs.begin()->second;
+			Request *convReq = conversionQueue_.front().request;
+			conversionQueue_.pop();
+
+			ife980_->processFrame(buffer, outBuf, &convReq->_d()->metadata());
+			FrameMetadata &outMeta = outBuf->_d()->metadata();
+			outMeta.status = buffer->metadata().status;
+			outMeta.sequence = buffer->metadata().sequence;
+			outMeta.timestamp = buffer->metadata().timestamp;
+			if (!outMeta.planes().empty() && !outBuf->planes().empty())
+				outMeta.planes()[0].bytesused = outBuf->planes()[0].length;
+			if (!rawStream_)
+				video_->queueBuffer(buffer);
+			pipe->completeBuffer(convReq, outBuf);
+			tryCompleteRequest(convReq);
+			return;
+		}
+
 		if (converter_)
 			converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
 		else
@@ -1039,7 +1062,7 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 	}
 
 	if (ife980_)
-		ife980_->processFrame(buffer);
+		ife980_->processFrame(buffer, nullptr, request ? &request->_d()->metadata() : nullptr);
 
 	/* Otherwise simply complete the request. */
 	pipe->completeBuffer(request, buffer);
@@ -1464,8 +1487,11 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 				data_->converter_
 					? data_->converter_->strideAndFrameSize(cfg.pixelFormat,
 										cfg.size)
-					: data_->swIsp_->strideAndFrameSize(cfg.pixelFormat,
-									    cfg.size);
+					: (data_->ife980_
+						   ? data_->ife980_->strideAndFrameSize(cfg.pixelFormat,
+										cfg.size)
+						   : data_->swIsp_->strideAndFrameSize(cfg.pixelFormat,
+									       cfg.size));
 			if (cfg.stride == 0)
 				return Invalid;
 		} else {
@@ -1731,6 +1757,9 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 
 	if (data->converter_) {
 		return data->converter_->configure(inputCfg, outputCfgs);
+	} else if (data->ife980_) {
+		const StreamConfiguration &outCfg = outputCfgs[0].get();
+		return data->ife980_->configureOutput(outCfg.pixelFormat, outCfg.stride);
 	} else {
 		ipa::softisp::IPAConfigInfo configInfo;
 		configInfo.sensorControls = data->sensor_->controls();
@@ -1751,7 +1780,9 @@ int SimplePipelineHandler::exportFrameBuffers(Camera *camera, Stream *stream,
 	if (data->useConversion_ && stream != data->rawStream_)
 		return data->converter_
 			       ? data->converter_->exportBuffers(stream, count, buffers)
-			       : data->swIsp_->exportBuffers(stream, count, buffers);
+			       : (data->ife980_
+					  ? data->ife980_->exportBuffers(count, buffers)
+					  : data->swIsp_->exportBuffers(stream, count, buffers));
 	else
 		return data->video_->exportBuffers(count, buffers);
 }
@@ -1894,6 +1925,8 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
 	}
 
 	data->frameInfo_.create(request, metadataRequired);
+	if (data->ife980_)
+		data->ife980_->queueControls(request->controls());
 	if (data->useConversion_) {
 		data->conversionQueue_.push({ request, std::move(buffers) });
 		if (data->swIsp_)

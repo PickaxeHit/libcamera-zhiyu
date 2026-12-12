@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * Zero-copy headless OpenGL ES 3.0 motion-adaptive temporal denoiser (TNR)
- * for SM8750 IFE980 NV12 DMA-BUF frames on Adreno 830.
+ * Zero-copy headless OpenGL ES 3.0 motion-adaptive temporal denoiser (TNR),
+ * noise-gated sharpening, and direct NV12->YUYV shader packer for SM8750
+ * IFE980 DMA-BUF frames on Adreno 830.
  */
 
 #pragma once
@@ -23,11 +24,17 @@ public:
 	void stop();
 
 	/*
-	 * Runs motion-adaptive temporal denoising in-place on an NV12 DMA-BUF
-	 * FrameBuffer. Returns true if GPU TNR executed, false if disabled or
-	 * unavailable.
+	 * Runs motion-adaptive temporal denoising + sharpening in-place on an
+	 * NV12 DMA-BUF FrameBuffer.
 	 */
 	bool process(FrameBuffer *buffer, double gainX);
+
+	/*
+	 * Runs optional TNR + sharpening on inputNv12 and packs directly into
+	 * an output YUYV DMA-BUF FrameBuffer on Adreno GPU (zero CPU copy).
+	 */
+	bool processToYuyv(FrameBuffer *inputNv12, FrameBuffer *outputYuyv,
+			   uint32_t yuyvStride, double gainX, bool runTnr);
 
 	bool isEnabled() const { return enabled_; }
 	double lastGpuMs() const { return lastGpuMs_; }
@@ -45,7 +52,7 @@ private:
 	int curIdx_ = 0;
 	double lastGpuMs_ = 0.0;
 
-	bool initGl();
+	bool initGl(bool allowWhenDisabled = false);
 	void releaseGl();
 };
 
