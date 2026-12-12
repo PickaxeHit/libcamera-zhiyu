@@ -1010,7 +1010,7 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 	}
 
 	if (ife980_)
-		ife980_->processFrame();
+		ife980_->processFrame(buffer);
 
 	/* Otherwise simply complete the request. */
 	pipe->completeBuffer(request, buffer);
@@ -1647,6 +1647,9 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	ret = video->setFormat(&captureFormat);
 	if (ret)
 		return ret;
+
+	if (data->ife980_)
+		data->ife980_->configure(captureFormat.size, captureFormat.planes[0].bpl);
 
 	if (captureFormat.planesCount != 1) {
 		LOG(SimplePipeline, Error)
