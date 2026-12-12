@@ -816,6 +816,8 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 					Configuration c = config;
 					c.captureSize = outSz;
 					c.outputFormats = { pixelFormat, formats::YUYV };
+					if (ife980_->hasHwJpeg())
+						c.outputFormats.push_back(formats::MJPEG);
 					c.outputSizes = SizeRange(outSz);
 					configs_.push_back(c);
 				}
@@ -1032,13 +1034,13 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 			Request *convReq = conversionQueue_.front().request;
 			conversionQueue_.pop();
 
-			ife980_->processFrame(buffer, outBuf, &convReq->_d()->metadata());
+			size_t outBytes = ife980_->processFrame(buffer, outBuf, &convReq->_d()->metadata());
 			FrameMetadata &outMeta = outBuf->_d()->metadata();
 			outMeta.status = buffer->metadata().status;
 			outMeta.sequence = buffer->metadata().sequence;
 			outMeta.timestamp = buffer->metadata().timestamp;
 			if (!outMeta.planes().empty() && !outBuf->planes().empty())
-				outMeta.planes()[0].bytesused = outBuf->planes()[0].length;
+				outMeta.planes()[0].bytesused = outBytes ? outBytes : outBuf->planes()[0].length;
 			if (!rawStream_)
 				video_->queueBuffer(buffer);
 			pipe->completeBuffer(convReq, outBuf);

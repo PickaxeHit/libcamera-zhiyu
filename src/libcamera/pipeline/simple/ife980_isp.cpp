@@ -311,6 +311,10 @@ std::pair<uint32_t, uint32_t> Ife980Isp::strideAndFrameSize(const PixelFormat &f
 		uint32_t stride = (size.width * 2 + 63U) & ~63U;
 		return { stride, stride * size.height };
 	}
+	if (fmt == formats::MJPEG && hasHwJpeg()) {
+		uint32_t frameSize = std::max<uint32_t>(size.width * size.height * 3 / 2, 262144U);
+		return { size.width, frameSize };
+	}
 	return { 0, 0 };
 }
 
@@ -326,23 +330,31 @@ void Ife980Isp::configure(const Size &size, uint32_t stride)
 
 int Ife980Isp::configureOutput(const PixelFormat &fmt, uint32_t outStride)
 {
-	if (fmt != formats::YUYV)
+	if (fmt != formats::YUYV && fmt != formats::MJPEG)
 		return -EINVAL;
 	if (!dmaHeap_.isValid()) {
-		LOG(Ife980Isp, Error) << "DmaBufAllocator unavailable for YUYV output";
+		LOG(Ife980Isp, Error) << "DmaBufAllocator unavailable for output";
 		return -ENODEV;
 	}
 	outFormat_ = fmt;
 	outStride_ = outStride;
+	outFrameSize_ = strideAndFrameSize(fmt, Size{ width_, height_ }).second;
+	if (fmt == formats::MJPEG) {
+		int ret = jpeg_.configure(width_, height_, stride_);
+		if (ret < 0)
+			return ret;
+	} else {
+		jpeg_.stop();
+	}
 	return 0;
 }
 
 int Ife980Isp::exportBuffers(unsigned int count,
 			     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
 {
-	if (!dmaHeap_.isValid() || outStride_ == 0 || height_ == 0)
+	if (!dmaHeap_.isValid() || outFrameSize_ == 0)
 		return -EINVAL;
-	return dmaHeap_.exportBuffers(count, { outStride_ * height_ }, buffers);
+	return dmaHeap_.exportBuffers(count, { outFrameSize_ }, buffers);
 }
 
 float Ife980Isp::focusPosToDiopters(int32_t pos) const
@@ -899,6 +911,7 @@ void Ife980Isp::stop()
 {
 	active_ = false;
 	tnr_.stop();
+	jpeg_.stop();
 	if (fd_ >= 0) {
 		::close(fd_);
 		fd_ = -1;
@@ -908,12 +921,12 @@ void Ife980Isp::stop()
 	vfePix_ = nullptr;
 }
 
-void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
-			     FrameBuffer *outputBuffer,
-			     ControlList *metadata)
+size_t Ife980Isp::processFrame(FrameBuffer *inputBuffer,
+			       FrameBuffer *outputBuffer,
+			       ControlList *metadata)
 {
 	if (!active_ || fd_ < 0 || !sensor_)
-		return;
+		return 0;
 
 	++frameCount_;
 
@@ -925,13 +938,18 @@ void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 				 afState_ == AfState::CoarseScan ||
 				 afState_ == AfState::FineScan);
 
-	/* 2. Zero-copy Adreno GPU TNR + sharpening (+ direct YUYV pack when requested). */
+	/* 2. Zero-copy Adreno GPU TNR + sharpening (+ YUYV pack or HW JPEG encode). */
 	const double gainX = static_cast<double>(curGain_) / unityGain_;
 	const bool runTnr = !afScanning;
+	size_t outBytes = 0;
 	if (outputBuffer && outFormat_ == formats::YUYV) {
 		tnr_.processToYuyv(inputBuffer, outputBuffer, outStride_, gainX, runTnr);
-	} else if (runTnr) {
-		tnr_.process(inputBuffer, gainX);
+		outBytes = static_cast<size_t>(outStride_) * height_;
+	} else {
+		if (runTnr)
+			tnr_.process(inputBuffer, gainX);
+		if (outputBuffer && outFormat_ == formats::MJPEG)
+			outBytes = jpeg_.encode(inputBuffer, outputBuffer);
 	}
 
 	fillMetadata(metadata);
@@ -939,7 +957,7 @@ void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 	/* 3. Read hardware AE_BG stats for AEC + AWB + Adaptive GTM. */
 	std::array<uint32_t, kAeBgWords> stats{};
 	if (getExtCtrlPtr(kCidAeBgStats, stats.data(), sizeof(stats)) < 0)
-		return;
+		return outBytes;
 
 	double wYSum = 0.0;
 	double wTotal = 0.0;
@@ -994,7 +1012,7 @@ void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 	}
 
 	if (wTotal <= 0.0 || totalPix == 0)
-		return;
+		return outBytes;
 
 	/* AWB update with Planckian-locus ratio guard against single-color scenes. */
 	if (awbWeight >= 4.0 && rSum > 1.0 && bSum > 1.0) {
@@ -1030,7 +1048,7 @@ void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 
 	/* Freeze AEC during active AF scan so exposure changes don't shift FoM peak. */
 	if (!aeEnable_ || afScanning || (frameCount_ % 2) != 0)
-		return;
+		return outBytes;
 
 	double yMean = std::max(1.0, wYSum / wTotal);
 	double satFrac = static_cast<double>(satPix) / static_cast<double>(totalPix);
@@ -1043,7 +1061,7 @@ void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 
 	double ratio = yTarget / yMean;
 	if (ratio >= 0.94 && ratio <= 1.06)
-		return;
+		return outBytes;
 
 	double step = std::clamp(std::pow(ratio, 0.5), 0.70, 1.45);
 	double curGainX = static_cast<double>(curGain_) / unityGain_;
@@ -1092,6 +1110,7 @@ void Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 			<< " focus=" << curFocus_
 			<< " tnr_ms=" << tnr_.lastGpuMs();
 	}
+	return outBytes;
 }
 
 } /* namespace libcamera */
