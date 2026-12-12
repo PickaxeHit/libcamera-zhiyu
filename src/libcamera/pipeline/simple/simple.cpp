@@ -796,14 +796,19 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 				config.outputSizes = config.captureSize;
 			}
 		} else if (ife980_) {
-			static const std::array<Size, 4> kIfe980Sizes = {
+			static const std::array<Size, 9> kIfe980Sizes = {
+				Size{ 4160, 3120 },
+				Size{ 3248, 2448 },
+				Size{ 2560, 1440 },
+				Size{ 2080, 1560 },
 				Size{ 1920, 1080 },
+				Size{ 1600, 1200 },
 				Size{ 1280, 960 },
 				Size{ 1280, 720 },
 				Size{ 640, 480 },
 			};
 			for (const Size &outSz : kIfe980Sizes) {
-				if (outSz.width <= size.width && outSz.height <= size.height) {
+				if (outSz.width + 4 <= size.width && outSz.height <= (size.height & ~7U)) {
 					Configuration c = config;
 					c.captureSize = outSz;
 					c.outputFormats = { pixelFormat };

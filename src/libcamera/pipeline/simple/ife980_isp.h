@@ -48,7 +48,8 @@ private:
 	int getExtCtrlPtr(uint32_t id, void *ptr, uint32_t size);
 
 	void programLsc502();
-	void programCc131(double rGain, double bGain);
+	void programCc131(double rGain, double bGain, double gainX);
+	void programGlut160(double shadowLift, double contrast);
 	void updateAbf(double gainX);
 
 	void initAf();
@@ -78,6 +79,10 @@ private:
 	double curRGain_ = 1.85;
 	double curBGain_ = 1.45;
 	int32_t lastAbf_ = -1;
+	double curShadowLift_ = 0.20;
+	double curContrast_ = 0.06;
+	double lastGlutLift_ = -1.0;
+	bool isGc08a8_ = false;
 
 	/* VCM Contrast-Detection Autofocus (CDAF) state */
 	AfState afState_ = AfState::Disabled;
