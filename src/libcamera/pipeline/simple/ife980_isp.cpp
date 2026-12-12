@@ -41,6 +41,7 @@ constexpr uint32_t kCidLsc502Enable = V4L2_CID_USER_BASE + 0x1003;
 constexpr uint32_t kCidLsc502Mesh = V4L2_CID_USER_BASE + 0x1004;
 constexpr uint32_t kCidAeBgStats = V4L2_CID_USER_BASE + 0x1005;
 constexpr uint32_t kCidAbf451Strength = V4L2_CID_USER_BASE + 0x1006;
+constexpr uint32_t kCidWb141 = V4L2_CID_USER_BASE + 0x1007;
 
 constexpr uint32_t kAeBgCells = 256;
 constexpr uint32_t kAeBgCellWords = 20;
@@ -181,9 +182,9 @@ void Ife980Isp::programCc131(double rGain, double bGain, double gainX)
 {
 	/* Sensor-specific daylight CCMs, smoothly softened at high ISO to suppress chroma noise */
 	constexpr double ccmOv13b10[3][3] = {
-		{  1.45, -0.30, -0.15 },
-		{ -0.25,  1.40, -0.15 },
-		{ -0.15, -0.30,  1.45 },
+		{  1.24, -0.14, -0.10 },
+		{ -0.10,  1.20, -0.10 },
+		{ -0.08, -0.14,  1.22 },
 	};
 	constexpr double ccmGc08a8[3][3] = {
 		{  1.35, -0.22, -0.13 },
@@ -202,7 +203,14 @@ void Ife980Isp::programCc131(double rGain, double bGain, double gainX)
 		for (int c = 0; c < 3; ++c)
 			ccm[r][c] = base[r][c] * (1.0 - t) + ccmCalm[r][c] * t;
 
-	const double wb[3] = { rGain, 1.0, bGain };
+	/* Apply AWB in hardware WB141 (pre-demosaic) when supported; fall back to CC131. */
+	std::array<uint32_t, 3> wb141 = {
+		1024U,
+		static_cast<uint32_t>(std::clamp<long>(std::lround(bGain * 1024.0), 256L, 8191L)),
+		static_cast<uint32_t>(std::clamp<long>(std::lround(rGain * 1024.0), 256L, 8191L)),
+	};
+	const bool preWbOk = (setExtCtrlPtr(kCidWb141, wb141.data(), sizeof(wb141)) == 0);
+	const double wb[3] = { preWbOk ? 1.0 : rGain, 1.0, preWbOk ? 1.0 : bGain };
 
 	double m[3][3];
 	for (int r = 0; r < 3; ++r)
@@ -881,8 +889,8 @@ void Ife980Isp::start(CameraSensor *sensor, V4L2Subdevice *vfePix)
 	else
 		curGain_ = std::clamp(static_cast<int32_t>(unityGain_ * 2.0), gainMin_, gainMax_);
 
-	curShadowLift_ = 0.20;
-	curContrast_ = 0.06;
+	curShadowLift_ = 0.10;
+	curContrast_ = 0.12;
 	lastGlutLift_ = curShadowLift_;
 	programGlut160(curShadowLift_, curContrast_);
 	programLsc502();
@@ -946,8 +954,7 @@ size_t Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 		tnr_.processToYuyv(inputBuffer, outputBuffer, outStride_, gainX, runTnr);
 		outBytes = static_cast<size_t>(outStride_) * height_;
 	} else {
-		if (runTnr)
-			tnr_.process(inputBuffer, gainX);
+		tnr_.process(inputBuffer, gainX, runTnr);
 		if (outputBuffer && outFormat_ == formats::MJPEG)
 			outBytes = jpeg_.encode(inputBuffer, outputBuffer);
 	}
@@ -1036,8 +1043,8 @@ size_t Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 		double p95 = cellYs[(cellYCount * 95) / 100];
 		double drRatio = p95 / p50;
 		double satFracNow = static_cast<double>(satPix) / static_cast<double>(totalPix);
-		double targetLift = std::clamp(0.15 + (drRatio - 2.0) * 0.25 + satFracNow * 6.0, 0.12, 1.45);
-		double targetContrast = (drRatio > 3.2) ? 0.04 : 0.10;
+		double targetLift = std::clamp(0.08 + (drRatio - 2.5) * 0.12 + satFracNow * 3.0, 0.05, 0.55);
+		double targetContrast = (drRatio > 3.5) ? 0.10 : 0.16;
 		curShadowLift_ = 0.80 * curShadowLift_ + 0.20 * targetLift;
 		curContrast_ = 0.80 * curContrast_ + 0.20 * targetContrast;
 		if (lastGlutLift_ < 0.0 || std::abs(curShadowLift_ - lastGlutLift_) >= 0.03) {
@@ -1053,7 +1060,7 @@ size_t Ife980Isp::processFrame(FrameBuffer *inputBuffer,
 	double yMean = std::max(1.0, wYSum / wTotal);
 	double satFrac = static_cast<double>(satPix) / static_cast<double>(totalPix);
 
-	double yTarget = 2200.0;
+	double yTarget = 2650.0;
 	if (satFrac > 0.015) {
 		double backoff = std::max(0.45, 1.0 - (satFrac - 0.015) * 8.0);
 		yTarget *= backoff;
