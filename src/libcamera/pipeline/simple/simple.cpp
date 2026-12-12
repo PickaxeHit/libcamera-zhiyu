@@ -1585,6 +1585,16 @@ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRo
 		cfg.pixelFormat = formats.begin()->first;
 		cfg.size = formats.begin()->second[0].max;
 
+		if (data->ife980_ && role != StreamRole::Raw) {
+			static constexpr Size kDefaultIfe980Size{ 1280, 720 };
+			for (const SizeRange &range : formats.begin()->second) {
+				if (range.contains(kDefaultIfe980Size)) {
+					cfg.size = kDefaultIfe980Size;
+					break;
+				}
+			}
+		}
+
 		config->addConfiguration(cfg);
 	}
 
