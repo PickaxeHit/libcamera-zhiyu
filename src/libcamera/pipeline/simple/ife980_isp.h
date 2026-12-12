@@ -17,6 +17,7 @@
 
 #include "libcamera/internal/dma_buf_allocator.h"
 
+#include "ife980_jpeg.h"
 #include "ife980_tnr.h"
 
 namespace libcamera {
@@ -33,6 +34,7 @@ public:
 	~Ife980Isp();
 
 	ControlInfoMap::Map controls(CameraSensor *sensor) const;
+	bool hasHwJpeg() const { return Ife980JpegEncoder::isAvailable(); }
 
 	std::pair<uint32_t, uint32_t> strideAndFrameSize(const PixelFormat &fmt,
 							 const Size &size) const;
@@ -45,9 +47,9 @@ public:
 	void stop();
 
 	void queueControls(const ControlList &ctrls);
-	void processFrame(FrameBuffer *inputBuffer,
-			  FrameBuffer *outputBuffer = nullptr,
-			  ControlList *metadata = nullptr);
+	size_t processFrame(FrameBuffer *inputBuffer,
+			    FrameBuffer *outputBuffer = nullptr,
+			    ControlList *metadata = nullptr);
 
 private:
 	enum class AfState {
@@ -95,6 +97,7 @@ private:
 	uint32_t stride_ = 0;
 	PixelFormat outFormat_;
 	uint32_t outStride_ = 0;
+	uint32_t outFrameSize_ = 0;
 	DmaBufAllocator dmaHeap_;
 
 	int32_t expMin_ = 4;
@@ -145,6 +148,7 @@ private:
 
 	/* Zero-copy Adreno GPU temporal denoiser + YUYV packer */
 	Ife980GpuTnr tnr_;
+	Ife980JpegEncoder jpeg_;
 };
 
 } /* namespace libcamera */
