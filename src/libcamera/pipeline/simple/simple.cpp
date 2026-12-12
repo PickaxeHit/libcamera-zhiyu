@@ -283,7 +283,8 @@ class SimpleCameraData : public Camera::Private
 public:
 	SimpleCameraData(SimplePipelineHandler *pipe,
 			 unsigned int numStreams,
-			 MediaEntity *sensor);
+			 MediaEntity *sensor,
+			 const std::set<MediaEntity *> &claimedEntities);
 
 	bool isValid() const { return sensor_ != nullptr; }
 	SimplePipelineHandler *pipe();
@@ -475,7 +476,8 @@ private:
 
 SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 				   unsigned int numStreams,
-				   MediaEntity *sensor)
+				   MediaEntity *sensor,
+				   const std::set<MediaEntity *> &claimedEntities)
 	: Camera::Private(pipe), streams_(numStreams), rawStream_(nullptr)
 {
 	/*
@@ -498,10 +500,32 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 	MediaPad *sinkPad;
 
 	MediaDevice *mediaDev = sensor->device();
-	MediaEntity *ife980Pix =
-		(mediaDev && mediaDev->driver() == "qcom-camss")
-			? mediaDev->getEntityByName("msm_vfe2_pix")
-			: nullptr;
+	MediaEntity *ife980Pix = nullptr;
+	std::string ife980VideoName;
+	if (mediaDev && mediaDev->driver() == "qcom-camss") {
+		MediaEntity *fallbackPix = nullptr;
+		std::string fallbackVideo;
+		for (int idx = 0; idx < 3; ++idx) {
+			std::string pixName = "msm_vfe" + std::to_string(idx) + "_pix";
+			std::string vidName = "msm_vfe" + std::to_string(idx) + "_video3";
+			MediaEntity *pix = mediaDev->getEntityByName(pixName);
+			if (!pix)
+				continue;
+			if (!fallbackPix) {
+				fallbackPix = pix;
+				fallbackVideo = vidName;
+			}
+			if (claimedEntities.find(pix) == claimedEntities.end()) {
+				ife980Pix = pix;
+				ife980VideoName = vidName;
+				break;
+			}
+		}
+		if (!ife980Pix && fallbackPix) {
+			ife980Pix = fallbackPix;
+			ife980VideoName = fallbackVideo;
+		}
+	}
 
 	queue.push({ sensor, nullptr });
 
@@ -511,12 +535,12 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 
 		/* Found the capture device. */
 		if (entity->function() == MEDIA_ENT_F_IO_V4L) {
-			if (ife980Pix && entity->name() != "msm_vfe2_video3")
+			if (ife980Pix && entity->name() != ife980VideoName)
 				continue;
 			LOG(SimplePipeline, Debug)
 				<< "Found capture device " << entity->name();
 			video = entity;
-			if (ife980Pix && entity->name() == "msm_vfe2_video3")
+			if (ife980Pix && entity->name() == ife980VideoName)
 				ife980PixEntity_ = ife980Pix;
 			break;
 		}
@@ -2046,7 +2070,7 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 
 	for (MediaEntity *sensor : sensors) {
 		std::unique_ptr<SimpleCameraData> data =
-			std::make_unique<SimpleCameraData>(this, numStreams, sensor);
+			std::make_unique<SimpleCameraData>(this, numStreams, sensor, entities);
 		if (!data->isValid()) {
 			LOG(SimplePipeline, Error)
 				<< "No valid pipeline for sensor '"
