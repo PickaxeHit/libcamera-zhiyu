@@ -49,6 +49,8 @@
 #include "libcamera/internal/v4l2_subdevice.h"
 #include "libcamera/internal/v4l2_videodevice.h"
 
+#include "ife980_isp.h"
+
 namespace libcamera {
 
 LOG_DEFINE_CATEGORY(SimplePipeline)
@@ -360,6 +362,8 @@ public:
 
 	std::unique_ptr<Converter> converter_;
 	std::unique_ptr<SoftwareIsp> swIsp_;
+	MediaEntity *ife980PixEntity_ = nullptr;
+	std::unique_ptr<Ife980Isp> ife980_;
 	SimpleFrames frameInfo_;
 
 	Rectangle scalerCrop_;
@@ -493,6 +497,12 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 	MediaEntity *video = nullptr;
 	MediaPad *sinkPad;
 
+	MediaDevice *mediaDev = sensor->device();
+	MediaEntity *ife980Pix =
+		(mediaDev && mediaDev->driver() == "qcom-camss")
+			? mediaDev->getEntityByName("msm_vfe2_pix")
+			: nullptr;
+
 	queue.push({ sensor, nullptr });
 
 	while (!queue.empty()) {
@@ -501,9 +511,13 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
 
 		/* Found the capture device. */
 		if (entity->function() == MEDIA_ENT_F_IO_V4L) {
+			if (ife980Pix && entity->name() != "msm_vfe2_video3")
+				continue;
 			LOG(SimplePipeline, Debug)
 				<< "Found capture device " << entity->name();
 			video = entity;
+			if (ife980Pix && entity->name() == "msm_vfe2_video3")
+				ife980PixEntity_ = ife980Pix;
 			break;
 		}
 
@@ -617,7 +631,12 @@ int SimpleCameraData::init()
 	/*
 	 * Instantiate Soft ISP if this is enabled for the given driver and no converter is used.
 	 */
-	if (!converter_ && pipe->swIspEnabled()) {
+	if (ife980PixEntity_) {
+		ife980_ = std::make_unique<Ife980Isp>();
+		LOG(SimplePipeline, Info)
+			<< "Using SM8750 IFE980 hardware ISP pipeline via "
+			<< ife980PixEntity_->name();
+	} else if (!converter_ && pipe->swIspEnabled()) {
 		swIsp_ = std::make_unique<SoftwareIsp>(pipe, sensor_.get(), &controlInfo_);
 		if (!swIsp_->isValid()) {
 			LOG(SimplePipeline, Warning)
@@ -752,6 +771,23 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 				config.outputFormats = { pixelFormat };
 				config.outputSizes = config.captureSize;
 			}
+		} else if (ife980_) {
+			static const std::array<Size, 4> kIfe980Sizes = {
+				Size{ 1920, 1080 },
+				Size{ 1280, 960 },
+				Size{ 1280, 720 },
+				Size{ 640, 480 },
+			};
+			for (const Size &outSz : kIfe980Sizes) {
+				if (outSz.width <= size.width && outSz.height <= size.height) {
+					Configuration c = config;
+					c.captureSize = outSz;
+					c.outputFormats = { pixelFormat };
+					c.outputSizes = SizeRange(outSz);
+					configs_.push_back(c);
+				}
+			}
+			continue;
 		} else {
 			config.outputFormats = { pixelFormat };
 			config.outputSizes = config.captureSize;
@@ -972,6 +1008,9 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 		conversionQueue_.pop();
 		return;
 	}
+
+	if (ife980_)
+		ife980_->processFrame();
 
 	/* Otherwise simply complete the request. */
 	pipe->completeBuffer(request, buffer);
@@ -1562,6 +1601,17 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	if (ret < 0)
 		return ret;
 
+	if (data->ife980_ && data->ife980PixEntity_) {
+		V4L2Subdevice *pixSubdev = subdev(data->ife980PixEntity_);
+		V4L2SubdeviceFormat outFmt{};
+		outFmt.code = MEDIA_BUS_FMT_YUYV8_1_5X8;
+		outFmt.size = pipeConfig->captureSize;
+		ret = pixSubdev->setFormat(1, &outFmt, V4L2Subdevice::ActiveFormat);
+		if (ret < 0)
+			return ret;
+		format = outFmt;
+	}
+
 	IPACameraSensorInfo sensorInfo;
 	ret = data->sensor_->sensorInfo(&sensorInfo);
 	if (ret)
@@ -1572,7 +1622,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 
 	/* Configure the video node, taking into account any Bayer pattern change. */
 	V4L2PixelFormat videoFormat;
-	if (format.code == pipeConfig->code) {
+	if (format.code == pipeConfig->code || !BayerFormat::fromPixelFormat(pipeConfig->captureFormat).isValid()) {
 		videoFormat = video->toV4L2PixelFormat(pipeConfig->captureFormat);
 	} else {
 		/*
@@ -1722,6 +1772,9 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 						      &DelayedControls::applyControls);
 	}
 
+	if (data->ife980_ && data->ife980PixEntity_)
+		data->ife980_->start(data->sensor_.get(), subdev(data->ife980PixEntity_));
+
 	ret = video->streamOn();
 	if (ret < 0) {
 		stop(camera);
@@ -1761,6 +1814,9 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
 		frameStartEmitter->frameStart.disconnect(data->delayedCtrls_.get(),
 							 &DelayedControls::applyControls);
 	}
+
+	if (data->ife980_)
+		data->ife980_->stop();
 
 	if (data->useConversion_) {
 		if (data->converter_)
