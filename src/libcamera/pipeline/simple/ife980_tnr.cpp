@@ -112,6 +112,36 @@ void main() {
 }
 )";
 
+
+const char *kFragSharpYSrc = R"(#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uSrcY;
+uniform vec2 uTexel;
+uniform float uSigma;
+uniform float uSharpAmount;
+
+void main() {
+	float c = texture(uSrcY, vUv).r;
+	float l = texture(uSrcY, vUv + vec2(-uTexel.x, 0.0)).r;
+	float r = texture(uSrcY, vUv + vec2( uTexel.x, 0.0)).r;
+	float u = texture(uSrcY, vUv + vec2(0.0, -uTexel.y)).r;
+	float d = texture(uSrcY, vUv + vec2(0.0,  uTexel.y)).r;
+
+	float blur = 0.25 * (l + r + u + d);
+	float detail = c - blur;
+
+	/* Noise-gated coring: leave flat areas untouched, sharpen real edges only */
+	float gate = smoothstep(uSigma * 0.7, uSigma * 2.2, abs(detail));
+	/* Clamp overshoot to prevent bright/dark halos */
+	float boost = clamp(detail * uSharpAmount * gate, -0.08, 0.08);
+
+	fragColor = vec4(clamp(c + boost, 0.0, 1.0), 0.0, 0.0, 1.0);
+}
+)";
+
 GLuint compileShader(GLenum type, const char *src)
 {
 	GLuint sh = glCreateShader(type);
@@ -160,10 +190,12 @@ struct Ife980GpuTnr::Impl {
 	GLuint vao = 0;
 	GLuint progY = 0;
 	GLuint progUV = 0;
+	GLuint progSharpY = 0;
 
 	GLint locYCur = -1, locYHist = -1, locYTexel = -1, locYSigma = -1, locYMaxBlend = -1;
 	GLint locUVCur = -1, locUVHist = -1, locUVCurY = -1, locUVHistY = -1;
 	GLint locUVSigmaUV = -1, locUVSigmaY = -1, locUVMaxBlend = -1;
+	GLint locSharpSrc = -1, locSharpTexel = -1, locSharpSigma = -1, locSharpAmount = -1;
 
 	GLuint histYTex[2] = { 0, 0 };
 	GLuint histYFbo[2] = { 0, 0 };
@@ -282,10 +314,12 @@ bool Ife980GpuTnr::initGl()
 	GLuint vs = compileShader(GL_VERTEX_SHADER, kVertSrc);
 	GLuint fsY = compileShader(GL_FRAGMENT_SHADER, kFragYSrc);
 	GLuint fsUV = compileShader(GL_FRAGMENT_SHADER, kFragUVSrc);
-	if (!vs || !fsY || !fsUV) {
+	GLuint fsSharp = compileShader(GL_FRAGMENT_SHADER, kFragSharpYSrc);
+	if (!vs || !fsY || !fsUV || !fsSharp) {
 		if (vs) glDeleteShader(vs);
 		if (fsY) glDeleteShader(fsY);
 		if (fsUV) glDeleteShader(fsUV);
+		if (fsSharp) glDeleteShader(fsSharp);
 		eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 		eglDestroyContext(g->dpy, g->ctx);
 		delete g;
@@ -294,12 +328,16 @@ bool Ife980GpuTnr::initGl()
 
 	g->progY = linkProgram(vs, fsY);
 	g->progUV = linkProgram(vs, fsUV);
+	g->progSharpY = linkProgram(vs, fsSharp);
 	glDeleteShader(vs);
 	glDeleteShader(fsY);
 	glDeleteShader(fsUV);
-	if (!g->progY || !g->progUV) {
+	glDeleteShader(fsSharp);
+	if (!g->progY || !g->progUV || !g->progSharpY) {
 		if (g->progY) glDeleteProgram(g->progY);
 		if (g->progUV) glDeleteProgram(g->progUV);
+		if (g->progSharpY) glDeleteProgram(g->progSharpY);
+		if (g->progSharpY) glDeleteProgram(g->progSharpY);
 		eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 		eglDestroyContext(g->dpy, g->ctx);
 		delete g;
@@ -319,6 +357,10 @@ bool Ife980GpuTnr::initGl()
 	g->locUVSigmaUV = glGetUniformLocation(g->progUV, "uSigmaUV");
 	g->locUVSigmaY = glGetUniformLocation(g->progUV, "uSigmaY");
 	g->locUVMaxBlend = glGetUniformLocation(g->progUV, "uMaxBlend");
+	g->locSharpSrc = glGetUniformLocation(g->progSharpY, "uSrcY");
+	g->locSharpTexel = glGetUniformLocation(g->progSharpY, "uTexel");
+	g->locSharpSigma = glGetUniformLocation(g->progSharpY, "uSigma");
+	g->locSharpAmount = glGetUniformLocation(g->progSharpY, "uSharpAmount");
 
 	glGenVertexArrays(1, &g->vao);
 	glGenTextures(2, g->histYTex);
@@ -535,12 +577,21 @@ bool Ife980GpuTnr::process([[maybe_unused]] FrameBuffer *buffer,
 		glUniform1f(g->locUVMaxBlend, maxBlend);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 
-		/* Pass 3: Zero-copy hardware blit back into NV12 DMA-BUF */
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, g->histYFbo[nextIdx]);
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g->dmabufYFbo);
-		glBlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_,
-				  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		/* Pass 3: Non-recursive noise-gated edge sharpening directly into Y DMA-BUF */
+		const float sharpAmt = static_cast<float>(
+			std::clamp(0.55 - 0.022 * gainX, 0.22, 0.55));
+		glBindFramebuffer(GL_FRAMEBUFFER, g->dmabufYFbo);
+		glViewport(0, 0, width_, height_);
+		glUseProgram(g->progSharpY);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, g->histYTex[nextIdx]);
+		glUniform1i(g->locSharpSrc, 0);
+		glUniform2f(g->locSharpTexel, 1.0f / width_, 1.0f / height_);
+		glUniform1f(g->locSharpSigma, sigmaY);
+		glUniform1f(g->locSharpAmount, sharpAmt);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
 
+		/* Zero-copy hardware blit UV back into NV12 DMA-BUF */
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, g->histUVFbo[nextIdx]);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g->dmabufUVFbo);
 		glBlitFramebuffer(0, 0, width_ / 2, height_ / 2,

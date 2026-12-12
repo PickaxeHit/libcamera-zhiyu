@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <linux/videodev2.h>
@@ -31,6 +32,7 @@ LOG_DEFINE_CATEGORY(Ife980Isp)
 namespace {
 
 constexpr uint32_t kCidCc131 = V4L2_CID_USER_BASE + 0x1000;
+constexpr uint32_t kCidGlut160Lut = V4L2_CID_USER_BASE + 0x1001;
 constexpr uint32_t kCidGlut160Enable = V4L2_CID_USER_BASE + 0x1002;
 constexpr uint32_t kCidLsc502Enable = V4L2_CID_USER_BASE + 0x1003;
 constexpr uint32_t kCidLsc502Mesh = V4L2_CID_USER_BASE + 0x1004;
@@ -110,23 +112,61 @@ int Ife980Isp::getExtCtrlPtr(uint32_t id, void *ptr, uint32_t size)
 void Ife980Isp::programLsc502()
 {
 	std::array<uint16_t, 4 * kLscNodes> mesh{};
-	constexpr double kCornerBoost = 0.20;
-	const double cx = (kLscW - 1) * 0.5;
-	const double cy = (kLscH - 1) * 0.5;
+	bool loadedCalib = false;
 
-	for (uint32_t y = 0; y < kLscH; ++y) {
-		for (uint32_t x = 0; x < kLscW; ++x) {
-			double dx = (x - cx) / cx;
-			double dy = (y - cy) / cy;
-			double r2 = std::min(1.0, (dx * dx + dy * dy) * 0.5);
-			uint16_t g = static_cast<uint16_t>(
-				std::lround(1024.0 * (1.0 + kCornerBoost * r2)));
-			g = std::clamp<uint16_t>(g, 1024, 16383);
-			uint32_t idx = y * kLscW + x;
-			mesh[0 * kLscNodes + idx] = g;
-			mesh[1 * kLscNodes + idx] = g;
-			mesh[2 * kLscNodes + idx] = g;
-			mesh[3 * kLscNodes + idx] = g;
+	/* Try loading per-sensor calibrated 17x13 RGB float .lsc table if present */
+	if (sensor_) {
+		std::string path = "/usr/share/libcamera/ipa/softisp/" + sensor_->model() + ".lsc";
+		std::ifstream f(path, std::ios::binary);
+		if (f.is_open()) {
+			std::array<float, kLscNodes * 3> vals{};
+			if (f.read(reinterpret_cast<char *>(vals.data()), sizeof(vals))) {
+				bool ok = true;
+				for (float v : vals) {
+					if (!std::isfinite(v) || v <= 0.1f || v > 15.0f) {
+						ok = false;
+						break;
+					}
+				}
+				if (ok) {
+					for (uint32_t i = 0; i < kLscNodes; ++i) {
+						uint16_t r = std::clamp<uint16_t>(static_cast<uint16_t>(std::lround(vals[i * 3 + 0] * 1024.0f)), 1024, 16383);
+						uint16_t g = std::clamp<uint16_t>(static_cast<uint16_t>(std::lround(vals[i * 3 + 1] * 1024.0f)), 1024, 16383);
+						uint16_t b = std::clamp<uint16_t>(static_cast<uint16_t>(std::lround(vals[i * 3 + 2] * 1024.0f)), 1024, 16383);
+						mesh[0 * kLscNodes + i] = swapRb_ ? b : r;
+						mesh[1 * kLscNodes + i] = g;
+						mesh[2 * kLscNodes + i] = g;
+						mesh[3 * kLscNodes + i] = swapRb_ ? r : b;
+					}
+					loadedCalib = true;
+					LOG(Ife980Isp, Info) << "Loaded calibrated LSC502 table from " << path;
+				}
+			}
+		}
+	}
+
+	if (!loadedCalib) {
+		/* Per-channel radial lens shading falloff compensation */
+		const double kBoostR = isGc08a8_ ? 0.24 : 0.26;
+		const double kBoostG = isGc08a8_ ? 0.20 : 0.22;
+		const double kBoostB = isGc08a8_ ? 0.22 : 0.24;
+		const double cx = (kLscW - 1) * 0.5;
+		const double cy = (kLscH - 1) * 0.5;
+
+		for (uint32_t y = 0; y < kLscH; ++y) {
+			for (uint32_t x = 0; x < kLscW; ++x) {
+				double dx = (x - cx) / cx;
+				double dy = (y - cy) / cy;
+				double r2 = std::min(1.0, (dx * dx + dy * dy) * 0.5);
+				uint16_t gr = std::clamp<uint16_t>(static_cast<uint16_t>(std::lround(1024.0 * (1.0 + kBoostR * r2))), 1024, 16383);
+				uint16_t gg = std::clamp<uint16_t>(static_cast<uint16_t>(std::lround(1024.0 * (1.0 + kBoostG * r2))), 1024, 16383);
+				uint16_t gb = std::clamp<uint16_t>(static_cast<uint16_t>(std::lround(1024.0 * (1.0 + kBoostB * r2))), 1024, 16383);
+				uint32_t idx = y * kLscW + x;
+				mesh[0 * kLscNodes + idx] = swapRb_ ? gb : gr;
+				mesh[1 * kLscNodes + idx] = gg;
+				mesh[2 * kLscNodes + idx] = gg;
+				mesh[3 * kLscNodes + idx] = swapRb_ ? gr : gb;
+			}
 		}
 	}
 
@@ -134,13 +174,31 @@ void Ife980Isp::programLsc502()
 	setExtCtrlInt(kCidLsc502Enable, 1);
 }
 
-void Ife980Isp::programCc131(double rGain, double bGain)
+void Ife980Isp::programCc131(double rGain, double bGain, double gainX)
 {
-	constexpr double ccm[3][3] = {
-		{  1.12, -0.06, -0.06 },
-		{ -0.04,  1.10, -0.06 },
-		{ -0.04, -0.08,  1.12 },
+	/* Sensor-specific daylight CCMs, smoothly softened at high ISO to suppress chroma noise */
+	constexpr double ccmOv13b10[3][3] = {
+		{  1.45, -0.30, -0.15 },
+		{ -0.25,  1.40, -0.15 },
+		{ -0.15, -0.30,  1.45 },
 	};
+	constexpr double ccmGc08a8[3][3] = {
+		{  1.35, -0.22, -0.13 },
+		{ -0.20,  1.32, -0.12 },
+		{ -0.12, -0.24,  1.36 },
+	};
+	constexpr double ccmCalm[3][3] = {
+		{  1.16, -0.08, -0.08 },
+		{ -0.06,  1.14, -0.08 },
+		{ -0.06, -0.09,  1.15 },
+	};
+	const auto &base = isGc08a8_ ? ccmGc08a8 : ccmOv13b10;
+	const double t = std::clamp((gainX - 4.0) / 10.0, 0.0, 0.85);
+	double ccm[3][3];
+	for (int r = 0; r < 3; ++r)
+		for (int c = 0; c < 3; ++c)
+			ccm[r][c] = base[r][c] * (1.0 - t) + ccmCalm[r][c] * t;
+
 	const double wb[3] = { rGain, 1.0, bGain };
 
 	double m[3][3];
@@ -164,6 +222,44 @@ void Ife980Isp::programCc131(double rGain, double bGain)
 	words[9] = 1;
 
 	setExtCtrlPtr(kCidCc131, words.data(), sizeof(words));
+}
+
+
+void Ife980Isp::programGlut160(double shadowLift, double contrast)
+{
+	/*
+	 * Hardware GLUT160 adaptive Global Tone Mapping (GTM) + sRGB gamma:
+	 * 64 piecewise-linear entries per channel ([G, B, R]), each packed as
+	 * ((delta & 0x3ff) << 10) | (base & 0x3ff).
+	 */
+	std::array<int32_t, 65> pts{};
+	for (int i = 0; i <= 64; ++i) {
+		double x = static_cast<double>(i) / 64.0;
+		/* Reinhard-style shadow lift + highlight shoulder roll-off */
+		double xHdr = (x * (1.0 + shadowLift)) / (1.0 + shadowLift * x);
+		/* Standard sRGB-like gamma */
+		double y = std::pow(std::clamp(xHdr, 0.0, 1.0), 1.0 / 2.2);
+		/* Gentle S-curve midtone contrast */
+		if (contrast > 0.001) {
+			double s = y * y * (3.0 - 2.0 * y);
+			y = y * (1.0 - contrast) + s * contrast;
+		}
+		pts[i] = std::clamp<int32_t>(static_cast<int32_t>(std::lround(y * 1023.0)), 0, 1023);
+	}
+
+	std::array<uint32_t, 3 * 64> lut{};
+	for (int i = 0; i < 64; ++i) {
+		int32_t base = pts[i];
+		int32_t delta = std::clamp(pts[i + 1] - pts[i], -512, 511);
+		uint32_t packed = (static_cast<uint32_t>(delta & 0x3ff) << 10) |
+				  static_cast<uint32_t>(base & 0x3ff);
+		lut[0 * 64 + i] = packed;
+		lut[1 * 64 + i] = packed;
+		lut[2 * 64 + i] = packed;
+	}
+
+	setExtCtrlPtr(kCidGlut160Lut, lut.data(), sizeof(lut));
+	setExtCtrlInt(kCidGlut160Enable, 1);
 }
 
 void Ife980Isp::updateAbf(double gainX)
@@ -425,9 +521,11 @@ void Ife980Isp::start(CameraSensor *sensor, V4L2Subdevice *vfePix)
 
 	std::string model = sensor_->model();
 	if (model.find("gc08a8") != std::string::npos) {
+		isGc08a8_ = true;
 		unityGain_ = 1024.0;
 		swapRb_ = true;
 	} else {
+		isGc08a8_ = false;
 		unityGain_ = 128.0;
 		swapRb_ = false;
 	}
@@ -444,9 +542,12 @@ void Ife980Isp::start(CameraSensor *sensor, V4L2Subdevice *vfePix)
 	else
 		curGain_ = std::clamp(static_cast<int32_t>(unityGain_ * 2.0), gainMin_, gainMax_);
 
-	setExtCtrlInt(kCidGlut160Enable, 1);
+	curShadowLift_ = 0.20;
+	curContrast_ = 0.06;
+	lastGlutLift_ = curShadowLift_;
+	programGlut160(curShadowLift_, curContrast_);
 	programLsc502();
-	programCc131(curRGain_, curBGain_);
+	programCc131(curRGain_, curBGain_, curGain_ / unityGain_);
 	updateAbf(curGain_ / unityGain_);
 	initAf();
 	tnr_.resetHistory();
@@ -508,6 +609,8 @@ void Ife980Isp::processFrame(FrameBuffer *buffer)
 	double gSum = 0.0;
 	double bSum = 0.0;
 	double awbWeight = 0.0;
+	std::array<double, kAeBgCells> cellYs{};
+	size_t cellYCount = 0;
 
 	for (uint32_t cell = 0; cell < kAeBgCells; ++cell) {
 		const uint32_t *c = &stats[cell * kAeBgCellWords];
@@ -522,6 +625,7 @@ void Ife980Isp::processFrame(FrameBuffer *buffer)
 			continue;
 
 		double yCell = static_cast<double>(c[8]) / static_cast<double>(cntY);
+		cellYs[cellYCount++] = yCell;
 		uint32_t gx = cell % 16;
 		uint32_t gy = cell / 16;
 		double dx = (static_cast<double>(gx) - 7.5) / 7.5;
@@ -558,7 +662,25 @@ void Ife980Isp::processFrame(FrameBuffer *buffer)
 		double alpha = (frameCount_ <= 4) ? 0.5 : 0.25;
 		curRGain_ = (1.0 - alpha) * curRGain_ + alpha * rTarget;
 		curBGain_ = (1.0 - alpha) * curBGain_ + alpha * bTarget;
-		programCc131(curRGain_, curBGain_);
+		programCc131(curRGain_, curBGain_, gainX);
+	}
+
+	/* Hardware GLUT160 Adaptive GTM / HDR tone curve (every 4 frames). */
+	if ((frameCount_ % 4) == 0 && cellYCount >= 16) {
+		std::sort(cellYs.begin(), cellYs.begin() + cellYCount);
+		double p50 = std::max(50.0, cellYs[cellYCount / 2]);
+		double p95 = cellYs[(cellYCount * 95) / 100];
+		double drRatio = p95 / p50;
+		double satFracNow = static_cast<double>(satPix) / static_cast<double>(totalPix);
+		/* Higher dynamic range or highlight clipping -> stronger shadow lift & highlight shoulder */
+		double targetLift = std::clamp(0.15 + (drRatio - 2.0) * 0.25 + satFracNow * 6.0, 0.12, 1.45);
+		double targetContrast = (drRatio > 3.2) ? 0.04 : 0.10;
+		curShadowLift_ = 0.80 * curShadowLift_ + 0.20 * targetLift;
+		curContrast_ = 0.80 * curContrast_ + 0.20 * targetContrast;
+		if (lastGlutLift_ < 0.0 || std::abs(curShadowLift_ - lastGlutLift_) >= 0.03) {
+			programGlut160(curShadowLift_, curContrast_);
+			lastGlutLift_ = curShadowLift_;
+		}
 	}
 
 	/* AEC update (every 2 frames to respect 2-frame sensor latency). */
