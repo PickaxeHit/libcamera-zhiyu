@@ -1310,17 +1310,25 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 	 * the smallest sensor resolution that can accommodate all streams
 	 * without upscaling.
 	 */
+	unsigned int maxSensorWidth = 0;
+	for (const SimpleCameraData::Configuration *pipeConfig : *configs)
+		maxSensorWidth = std::max(maxSensorWidth, pipeConfig->sensorSize.width);
+
 	const SimpleCameraData::Configuration *maxPipeConfig = nullptr;
+	const SimpleCameraData::Configuration *fullFovPipeConfig = nullptr;
 	pipeConfig_ = nullptr;
 
 	for (const SimpleCameraData::Configuration *pipeConfig : *configs) {
 		const Size &captureSize = pipeConfig->captureSize;
 		const Size &maxOutputSize = pipeConfig->outputSizes.max;
+		const bool fullFov = pipeConfig->sensorSize.width * 2 + 128 >= maxSensorWidth;
 
 		if (maxOutputSize.width >= maxProcessedStreamSize.width &&
 		    maxOutputSize.height >= maxProcessedStreamSize.height &&
 		    captureSize.width >= maxRawStreamSize.width &&
 		    captureSize.height >= maxRawStreamSize.height) {
+			if (fullFov && (!fullFovPipeConfig || captureSize < fullFovPipeConfig->captureSize))
+				fullFovPipeConfig = pipeConfig;
 			if (!pipeConfig_ || captureSize < pipeConfig_->captureSize)
 				pipeConfig_ = pipeConfig;
 		}
@@ -1328,6 +1336,10 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 		if (!maxPipeConfig || maxPipeConfig->captureSize < captureSize)
 			maxPipeConfig = pipeConfig;
 	}
+
+	/* Prefer full-FOV (full or 2x2 binned) sensor modes over narrow cropped windows. */
+	if (fullFovPipeConfig)
+		pipeConfig_ = fullFovPipeConfig;
 
 	/* If no configuration was large enough, select the largest one. */
 	if (!pipeConfig_)
