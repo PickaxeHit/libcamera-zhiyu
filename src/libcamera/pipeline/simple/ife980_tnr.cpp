@@ -26,7 +26,10 @@
 #define GL_GLEXT_PROTOTYPES
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
+#include <linux/dma-buf.h>
 #include <linux/drm_fourcc.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #endif
 
 namespace libcamera {
@@ -342,6 +345,7 @@ struct Ife980GpuTnr::Impl {
 	GLuint dmabufYTex = 0, dmabufYFbo = 0;
 	GLuint dmabufUVTex = 0, dmabufUVFbo = 0;
 	GLuint dmabufOutTex = 0, dmabufOutFbo = 0;
+	GLuint tmpYuyvTex = 0, tmpYuyvFbo = 0;
 };
 
 #else
@@ -579,6 +583,8 @@ void Ife980GpuTnr::releaseGl()
 
 	if (g->dpy != EGL_NO_DISPLAY && g->ctx != EGL_NO_CONTEXT) {
 		eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx);
+		if (g->tmpYuyvFbo) glDeleteFramebuffers(1, &g->tmpYuyvFbo);
+		if (g->tmpYuyvTex) glDeleteTextures(1, &g->tmpYuyvTex);
 		if (g->dmabufOutFbo) glDeleteFramebuffers(1, &g->dmabufOutFbo);
 		if (g->dmabufOutTex) glDeleteTextures(1, &g->dmabufOutTex);
 		if (g->dmabufYFbo) glDeleteFramebuffers(1, &g->dmabufYFbo);
@@ -880,21 +886,44 @@ bool Ife980GpuTnr::processToYuyv([[maybe_unused]] FrameBuffer *inputNv12,
 		return false;
 	}
 
-	EGLint attrOut[] = {
-		EGL_WIDTH, static_cast<EGLint>(width_ / 2),
-		EGL_HEIGHT, static_cast<EGLint>(height_),
-		EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR8888,
-		EGL_DMA_BUF_PLANE0_FD_EXT, outFd,
-		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-		EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(yuyvStride),
-		EGL_NONE
-	};
-	EGLImageKHR imgOut = g->createImage(g->dpy, EGL_NO_CONTEXT,
-					    EGL_LINUX_DMA_BUF_EXT, nullptr, attrOut);
-	if (imgOut == EGL_NO_IMAGE_KHR) {
-		g->destroyImage(g->dpy, imgUV);
-		g->destroyImage(g->dpy, imgY);
-		return false;
+	/*
+	 * Adreno linear FBO DMA-BUF imports require 64-byte pitch alignment.
+	 * Use the zero-copy EGLImage path whenever yuyvStride is 64-byte aligned,
+	 * and fall back to an internal RGBA8 FBO + tightly-packed glReadPixels()
+	 * for unaligned widths so consumers that ignore stride never smear.
+	 */
+	const bool directDmabuf = ((yuyvStride & 63U) == 0);
+	EGLImageKHR imgOut = EGL_NO_IMAGE_KHR;
+	if (directDmabuf) {
+		EGLint attrOut[] = {
+			EGL_WIDTH, static_cast<EGLint>(width_ / 2),
+			EGL_HEIGHT, static_cast<EGLint>(height_),
+			EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR8888,
+			EGL_DMA_BUF_PLANE0_FD_EXT, outFd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(yuyvStride),
+			EGL_NONE
+		};
+		imgOut = g->createImage(g->dpy, EGL_NO_CONTEXT,
+					EGL_LINUX_DMA_BUF_EXT, nullptr, attrOut);
+		if (imgOut == EGL_NO_IMAGE_KHR) {
+			g->destroyImage(g->dpy, imgUV);
+			g->destroyImage(g->dpy, imgY);
+			return false;
+		}
+	} else if (!g->tmpYuyvFbo) {
+		glGenTextures(1, &g->tmpYuyvTex);
+		glGenFramebuffers(1, &g->tmpYuyvFbo);
+		glBindTexture(GL_TEXTURE_2D, g->tmpYuyvTex);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width_ / 2, height_, 0,
+			     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindFramebuffer(GL_FRAMEBUFFER, g->tmpYuyvFbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+				       GL_TEXTURE_2D, g->tmpYuyvTex, 0);
 	}
 
 	glActiveTexture(GL_TEXTURE0);
@@ -919,16 +948,18 @@ bool Ife980GpuTnr::processToYuyv([[maybe_unused]] FrameBuffer *inputNv12,
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 			       GL_TEXTURE_2D, g->dmabufUVTex, 0);
 
-	glActiveTexture(GL_TEXTURE2);
-	glBindTexture(GL_TEXTURE_2D, g->dmabufOutTex);
-	g->targetTex(GL_TEXTURE_2D, imgOut);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glBindFramebuffer(GL_FRAMEBUFFER, g->dmabufOutFbo);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-			       GL_TEXTURE_2D, g->dmabufOutTex, 0);
+	if (directDmabuf) {
+		glActiveTexture(GL_TEXTURE2);
+		glBindTexture(GL_TEXTURE_2D, g->dmabufOutTex);
+		g->targetTex(GL_TEXTURE_2D, imgOut);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindFramebuffer(GL_FRAMEBUFFER, g->dmabufOutFbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+				       GL_TEXTURE_2D, g->dmabufOutTex, 0);
+	}
 
 	const bool doTnr = enabled_ && runTnr && (gainX >= tnrGainThreshold_);
 	if (!doTnr)
@@ -1036,8 +1067,8 @@ bool Ife980GpuTnr::processToYuyv([[maybe_unused]] FrameBuffer *inputNv12,
 		packSrcUV = fcsDstTex;
 	}
 
-	/* Fused NV12 -> YUYV packing pass directly into output DMA-BUF */
-	glBindFramebuffer(GL_FRAMEBUFFER, g->dmabufOutFbo);
+	/* Fused NV12 -> YUYV packing pass (zero-copy DMA-BUF or fallback FBO) */
+	glBindFramebuffer(GL_FRAMEBUFFER, directDmabuf ? g->dmabufOutFbo : g->tmpYuyvFbo);
 	glViewport(0, 0, width_ / 2, height_);
 	glUseProgram(g->progPackYuyv);
 	glActiveTexture(GL_TEXTURE0);
@@ -1051,9 +1082,28 @@ bool Ife980GpuTnr::processToYuyv([[maybe_unused]] FrameBuffer *inputNv12,
 	glUniform1f(g->locPackSharp, sharpAmt);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 
-	glFinish();
-
-	g->destroyImage(g->dpy, imgOut);
+	if (directDmabuf) {
+		glFinish();
+		g->destroyImage(g->dpy, imgOut);
+	} else {
+		const size_t mapSize = static_cast<size_t>(yuyvStride) * height_;
+		void *dst = mmap(nullptr, mapSize, PROT_READ | PROT_WRITE, MAP_SHARED, outFd, 0);
+		if (dst != MAP_FAILED) {
+			dma_buf_sync sync{ DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+			ioctl(outFd, DMA_BUF_IOCTL_SYNC, &sync);
+			glPixelStorei(GL_PACK_ALIGNMENT, 4);
+			glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(yuyvStride / 4));
+			glReadPixels(0, 0, static_cast<GLsizei>(width_ / 2),
+				     static_cast<GLsizei>(height_),
+				     GL_RGBA, GL_UNSIGNED_BYTE, dst);
+			glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+			sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+			ioctl(outFd, DMA_BUF_IOCTL_SYNC, &sync);
+			munmap(dst, mapSize);
+		} else {
+			glFinish();
+		}
+	}
 	g->destroyImage(g->dpy, imgUV);
 	g->destroyImage(g->dpy, imgY);
 

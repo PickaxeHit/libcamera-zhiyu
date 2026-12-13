@@ -321,7 +321,7 @@ std::pair<uint32_t, uint32_t> Ife980Isp::strideAndFrameSize(const PixelFormat &f
 							    const Size &size) const
 {
 	if (fmt == formats::YUYV) {
-		uint32_t stride = (size.width * 2 + 63U) & ~63U;
+		uint32_t stride = size.width * 2;
 		return { stride, stride * size.height };
 	}
 	if (fmt == formats::MJPEG && hasHwJpeg()) {
