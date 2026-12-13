@@ -42,10 +42,15 @@ constexpr uint32_t kCidLsc502Mesh = V4L2_CID_USER_BASE + 0x1004;
 constexpr uint32_t kCidAeBgStats = V4L2_CID_USER_BASE + 0x1005;
 constexpr uint32_t kCidAbf451Strength = V4L2_CID_USER_BASE + 0x1006;
 constexpr uint32_t kCidWb141 = V4L2_CID_USER_BASE + 0x1007;
+constexpr uint32_t kCidCafStats = V4L2_CID_USER_BASE + 0x1008;
 
 constexpr uint32_t kAeBgCells = 256;
 constexpr uint32_t kAeBgCellWords = 20;
 constexpr uint32_t kAeBgWords = kAeBgCells * kAeBgCellWords;
+
+constexpr uint32_t kCafCells = 12;
+constexpr uint32_t kCafCellWords = 24;
+constexpr uint32_t kCafWords = kCafCells * kCafCellWords;
 
 constexpr uint32_t kLscW = 17;
 constexpr uint32_t kLscH = 13;
@@ -463,8 +468,67 @@ void Ife980Isp::initAf(bool allowHillClimb)
 		<< " coarseStep=" << afStep_;
 }
 
+bool Ife980Isp::measureHwCaf(double &fom, double &meanY)
+{
+	if (fd_ < 0 || !hwCafSupported_)
+		return false;
+
+	std::array<uint32_t, kCafWords> caf{};
+	if (getExtCtrlPtr(kCidCafStats, caf.data(), sizeof(caf)) != 0) {
+		hwCafSupported_ = false;
+		return false;
+	}
+
+	static constexpr std::array<double, kCafCells> kWeights = {
+		0.25, 1.0, 1.0, 0.25,
+		1.0,  4.0, 4.0, 1.0,
+		0.25, 1.0, 1.0, 0.25,
+	};
+
+	double wFvNormSum = 0.0;
+	double wYSum = 0.0;
+	double wTotal = 0.0;
+	uint64_t rawFvTotal = 0;
+
+	for (uint32_t i = 0; i < kCafCells; ++i) {
+		const uint32_t *c = &caf[i * kCafCellWords];
+		uint32_t cnt = c[1] >> 7;
+		uint32_t ySum = c[0];
+		if (cnt == 0 || ySum == 0)
+			continue;
+
+		/* Four distinct H1/H2/V1/V2 bandpass filter energies per cell. */
+		uint64_t fv = static_cast<uint64_t>(c[2]) +
+			      static_cast<uint64_t>(c[6]) +
+			      static_cast<uint64_t>(c[14]) +
+			      static_cast<uint64_t>(c[18]);
+		rawFvTotal += fv;
+
+		double w = kWeights[i];
+		wFvNormSum += w * (static_cast<double>(fv) / static_cast<double>(ySum));
+		wYSum += w * (static_cast<double>(ySum) / static_cast<double>(cnt));
+		wTotal += w;
+	}
+
+	if (wTotal <= 0.0 || rawFvTotal == 0)
+		return false;
+
+	fom = (wFvNormSum / wTotal) * 100000.0;
+	meanY = (wYSum / wTotal) * 0.25;
+
+	if (!hwCafLogged_) {
+		hwCafLogged_ = true;
+		LOG(Ife980Isp, Info)
+			<< "Using IFE980 TFEHAF10 hardware CAF stats for VCM AF (zero-copy)";
+	}
+	return true;
+}
+
 bool Ife980Isp::measureContrast(FrameBuffer *buffer, double &fom, double &meanY)
 {
+	if (hwCafSupported_ && measureHwCaf(fom, meanY))
+		return true;
+
 	if (!buffer || buffer->planes().empty() || width_ < 64 || height_ < 64)
 		return false;
 
@@ -825,6 +889,8 @@ void Ife980Isp::start(CameraSensor *sensor, V4L2Subdevice *vfePix)
 	vfePix_ = vfePix;
 	frameCount_ = 0;
 	lastAbf_ = -1;
+	hwCafSupported_ = true;
+	hwCafLogged_ = false;
 	curRGain_ = 1.85;
 	curBGain_ = 1.45;
 
