@@ -799,9 +799,9 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 		} else if (ife980_) {
 			static const std::array<Size, 9> kIfe980Sizes = {
 				Size{ 4160, 3120 },
-				Size{ 3248, 2448 },
+				Size{ 3200, 2400 },
 				Size{ 2560, 1440 },
-				Size{ 2080, 1560 },
+				Size{ 2048, 1536 },
 				Size{ 1920, 1080 },
 				Size{ 1600, 1200 },
 				Size{ 1280, 960 },
