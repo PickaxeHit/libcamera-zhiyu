@@ -79,6 +79,7 @@ private:
 	void initAf(bool allowHillClimb = true);
 	void startCoarseScan();
 	void startFineScan(int32_t centerPos, int32_t step);
+	bool measureHwCaf(double &fom, double &meanY);
 	bool measureContrast(FrameBuffer *buffer, double &fom, double &meanY);
 	void stepAf(FrameBuffer *buffer);
 	float focusPosToDiopters(int32_t pos) const;
@@ -144,6 +145,8 @@ private:
 	int32_t afClimbDir_ = 1;
 	int afClimbSteps_ = 0;
 	uint64_t afScanStartFrame_ = 0;
+	bool hwCafSupported_ = true;
+	bool hwCafLogged_ = false;
 	std::vector<AfSample> afSamples_;
 
 	/* Zero-copy Adreno GPU temporal denoiser + YUYV packer */
